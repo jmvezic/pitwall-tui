@@ -222,7 +222,10 @@ pub fn run(
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        eprintln!("Sign in to F1 TV in the browser window that opens (close it to cancel).");
+        eprintln!(
+            "Sign in to F1 TV in the browser window that opens; it closes by itself once \
+             you're signed in. Quit it to cancel."
+        );
         let t = rt.block_on(signin::sign_in(profile))?;
         config::save_token(config_file, &t.token)?;
         println!(
@@ -587,7 +590,7 @@ fn parse_binarycookies(b: &[u8]) -> anyhow::Result<Vec<SafariCookie>> {
 
 /// Opens a copy of a cookie database: browsers keep theirs locked while
 /// running. The write-ahead log is copied too, so recent cookies are seen.
-fn with_db_copy<T>(
+pub(crate) fn with_db_copy<T>(
     db: &Path,
     f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
 ) -> anyhow::Result<T> {

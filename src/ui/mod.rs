@@ -35,6 +35,8 @@ const MAP_FRAME: Duration = Duration::from_millis(250);
 const BLINK: Duration = Duration::from_millis(500);
 /// How often to check the F1 TV sign-in.
 const SIGN_IN_CHECK: Duration = Duration::from_secs(30);
+/// Shown while the live feed reconnects with a new sign-in, until it has.
+const RECONNECTING: &str = "signed in to F1 TV: reconnecting";
 pub const STALE_AFTER: Duration = Duration::from_secs(15);
 /// Longest live delay.
 pub const MAX_DELAY: Duration = Duration::from_secs(300);
@@ -391,6 +393,11 @@ impl App {
                 self.dirty = true;
             }
             FeedEvent::Conn(c) => {
+                if matches!(c, ConnStatus::Connected)
+                    && self.notice.as_deref() == Some(RECONNECTING)
+                {
+                    self.notice = Some("signed in to F1 TV".into());
+                }
                 self.conn = Some(c);
                 self.dirty = true;
             }
@@ -506,17 +513,21 @@ impl App {
                 && let Source::Live(reset) = &self.source
             {
                 let _ = reset.try_send(());
-                self.notice = Some("signed in to F1 TV: reconnecting".into());
+                self.notice = Some(RECONNECTING.into());
             }
             self.dirty = true;
         }
     }
 
-    /// `l`: signs in to F1 TV in a browser window, in the background.
+    /// `l`: signs in to F1 TV in a browser window, in the background, or
+    /// cancels the sign-in in progress. On macOS the browser outlives its
+    /// window, so closing the window doesn't cancel it.
     fn start_sign_in(&mut self) {
         self.dirty = true;
-        if self.signing_in.is_some() {
-            self.notice = Some("finish signing in in the browser window".into());
+        if let Some(h) = self.signing_in.take() {
+            // Dropping the sign-in closes its window.
+            h.abort();
+            self.notice = Some("F1 TV sign-in cancelled".into());
             return;
         }
         if self.token_file.is_none() {
@@ -528,7 +539,9 @@ impl App {
         self.signing_in = Some(tokio::spawn(async move {
             crate::signin::sign_in(&profile).await
         }));
-        self.notice = Some("sign in to F1 TV in the browser window (close it to cancel)".into());
+        self.notice = Some(
+            "sign in to F1 TV in the browser window: it closes by itself (l to cancel)".into(),
+        );
     }
 
     /// Saves the token once the sign-in started with `l` is done.
@@ -889,6 +902,15 @@ mod tests {
             Some("signed in to F1 TV: reconnecting")
         );
         assert!(resets.try_recv().is_ok());
+
+        // Once the feed is back, the notice says so.
+        app.on_arrival(FeedEvent::Conn(ConnStatus::Connecting));
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("signed in to F1 TV: reconnecting")
+        );
+        app.on_arrival(FeedEvent::Conn(ConnStatus::Connected));
+        assert_eq!(app.notice.as_deref(), Some("signed in to F1 TV"));
     }
 
     #[test]

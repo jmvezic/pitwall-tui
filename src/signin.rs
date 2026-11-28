@@ -1,8 +1,14 @@
 //! `pitwall login`'s default: opens F1's sign-in page in a Chrome window
-//! on pitwall's own browser profile and takes the token from the window's
-//! cookies over the DevTools protocol once you have signed in. Unlike
-//! reading a browser's cookie store, this needs no Keychain prompt or Full
-//! Disk Access.
+//! on pitwall's own browser profile and, once you have signed in, takes the
+//! token from that profile's cookies. Unlike reading a browser's cookie
+//! store, this needs no Keychain prompt or Full Disk Access.
+//!
+//! F1's sign-in page refuses to sign in a browser that has its DevTools
+//! port open, so the window opens without one. pitwall watches the
+//! profile's history for the window reaching F1 TV (or its cookie database
+//! for a new `login-session` cookie), quits the window so the browser saves
+//! its cookies, and then reopens the profile headless on a blank page, with
+//! the port, to have the browser hand over the decrypted cookie.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -17,7 +23,7 @@ use tokio::process::{Child, Command};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
-use crate::config;
+use crate::{config, login};
 
 /// F1's sign-in form; once signed in it sends the browser on to F1 TV,
 /// which sets the `login-session` cookie.
@@ -25,16 +31,15 @@ const SIGN_IN_URL: &str =
     "https://account.formula1.com/#/en/login?redirect=https%3A%2F%2Ff1tv.formula1.com%2F";
 const COOKIE: &str = "login-session";
 const HOST_SUFFIX: &str = "formula1.com";
+/// Where the sign-in page sends the browser once you have signed in.
+const F1TV_ORIGIN: &str = "https://f1tv.formula1.com/";
 const WAIT: Duration = Duration::from_secs(600);
-/// F1's cookie banner lives in a frame from here and, on a new profile,
-/// holds back the sign-in form until it's answered.
-const CONSENT_ORIGIN: &str = "https://consent.formula1.com/";
-const ESSENTIAL_ONLY: &str = r#"(() => {
-  const b = [...document.querySelectorAll('button')]
-    .find(e => /^essential only/i.test(e.innerText.trim()));
-  if (b) b.click();
-  return !!b;
-})()"#;
+/// How often to look for the sign-in; the session files are checked this
+/// often, the databases (slower to copy, slower to update) every fourth.
+const POLL: Duration = Duration::from_millis(250);
+/// A browser that exits this soon after starting handed the window to one
+/// already running on the profile.
+const HANDED_OFF: Duration = Duration::from_secs(3);
 
 /// Browsers that take Chrome's command-line switches, most likely first.
 #[cfg(target_os = "macos")]
@@ -88,39 +93,233 @@ pub async fn sign_in(profile: &Path) -> anyhow::Result<Token> {
         bail!("no Chrome, Brave, Edge or Chromium found to sign in with");
     };
     std::fs::create_dir_all(profile).with_context(|| format!("creating {}", profile.display()))?;
-    // The browser writes its debugging port here once it is listening.
-    let port_file = profile.join("DevToolsActivePort");
-    let _ = std::fs::remove_file(&port_file);
-    let mut child = Command::new(&exe)
+    // A cookie the profile already had is not the one we're waiting for.
+    let seen = cookie_rows(profile).unwrap_or_default();
+    let since = chrome_time(Utc::now());
+    let mut window = launch(&exe, profile, &[SIGN_IN_URL])?;
+    let res = wait_for_sign_in(&mut window, profile, &seen, since).await;
+    // Quitting makes the browser save the cookies it has kept in memory.
+    quit(&mut window).await;
+    res?;
+    read_token(&exe, profile).await
+}
+
+fn launch(exe: &Path, profile: &Path, args: &[&str]) -> anyhow::Result<Child> {
+    Command::new(exe)
         .kill_on_drop(true)
         .arg(format!("--user-data-dir={}", profile.display()))
         .args([
-            "--remote-debugging-port=0",
             "--no-first-run",
             "--no-default-browser-check",
             // Keep macOS from asking for Keychain access for this profile.
             "--use-mock-keychain",
-            SIGN_IN_URL,
         ])
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .with_context(|| format!("starting {}", exe.display()))?;
+        .with_context(|| format!("starting {}", exe.display()))
+}
 
-    let res = wait_for_token(&mut child, &port_file).await;
-    // On success the window was asked to close; give it a moment, then make
-    // sure it's gone.
-    if tokio::time::timeout(Duration::from_secs(5), child.wait())
+/// Waits until the window has been sent on to F1 TV since `since`, which
+/// only happens once you have signed in (F1 sets its cookie just before),
+/// or a `login-session` cookie that isn't one of `seen` has reached the
+/// profile's cookie database. The browser records the open tab in its
+/// session file at once and in its history within ten seconds or so, but
+/// may keep cookies in memory for minutes.
+async fn wait_for_sign_in(
+    window: &mut Child,
+    profile: &Path,
+    seen: &[Vec<u8>],
+    since: i64,
+) -> anyhow::Result<()> {
+    let started = Instant::now();
+    let fresh = || {
+        cookie_rows(profile)
+            .inspect_err(|e| tracing::debug!("reading the sign-in cookies: {e:#}"))
+            .is_ok_and(|rows| rows.iter().any(|r| !seen.contains(r)))
+    };
+    let mut tick = 0u64;
+    loop {
+        tokio::time::sleep(POLL).await;
+        tick += 1;
+        if session_shows_f1tv(profile, since) {
+            return Ok(());
+        }
+        if !tick.is_multiple_of(4) {
+            continue;
+        }
+        if fresh()
+            || visited_f1tv(profile, since)
+                .inspect_err(|e| tracing::debug!("reading the sign-in history: {e:#}"))
+                .unwrap_or(false)
+        {
+            return Ok(());
+        }
+        if window.try_wait()?.is_some() {
+            // It saves its cookies as it quits.
+            if fresh() {
+                return Ok(());
+            }
+            if started.elapsed() < HANDED_OFF {
+                bail!(
+                    "the browser exited at once; if a pitwall sign-in window is already open, \
+                     quit it and try again"
+                );
+            }
+            bail!("the sign-in window was closed before signing in");
+        }
+        if started.elapsed() > WAIT {
+            bail!(
+                "gave up waiting for the sign-in after {} minutes",
+                WAIT.as_secs() / 60
+            );
+        }
+    }
+}
+
+/// Chrome's clock: microseconds since 1601.
+fn chrome_time(t: DateTime<Utc>) -> i64 {
+    t.timestamp_micros() + 11_644_473_600 * 1_000_000
+}
+
+/// Whether a session file the browser started after `since` (Chrome time)
+/// has F1 TV open. Each launch starts new files named after the time; they
+/// hold the tabs' addresses as plain text. The sign-in page's own address
+/// only has F1 TV's percent-encoded, so it doesn't count.
+fn session_shows_f1tv(profile: &Path, since: i64) -> bool {
+    let Ok(entries) = std::fs::read_dir(profile.join("Default/Sessions")) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        let name = e.file_name();
+        let started = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("Session_").or(n.strip_prefix("Tabs_")))
+            .and_then(|t| t.parse::<i64>().ok());
+        started.is_some_and(|t| t >= since)
+            && std::fs::read(e.path()).is_ok_and(|b| {
+                b.windows(F1TV_ORIGIN.len())
+                    .any(|w| w == F1TV_ORIGIN.as_bytes())
+            })
+    })
+}
+
+/// Whether the profile's history has a visit to F1 TV after `since`
+/// (Chrome time).
+fn visited_f1tv(profile: &Path, since: i64) -> anyhow::Result<bool> {
+    let db = profile.join("Default/History");
+    if !db.is_file() {
+        return Ok(false);
+    }
+    login::with_db_copy(&db, |conn| {
+        conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM visits JOIN urls ON urls.id = visits.url \
+             WHERE visits.visit_time > ?1 AND urls.url LIKE ?2)",
+            (since, format!("{F1TV_ORIGIN}%")),
+            |r| r.get(0),
+        )
+    })
+}
+
+/// The encrypted values of the F1 TV cookies in the profile's cookie
+/// database; none if it has no database yet.
+fn cookie_rows(profile: &Path) -> anyhow::Result<Vec<Vec<u8>>> {
+    let default = profile.join("Default");
+    let Some(db) = [default.join("Network/Cookies"), default.join("Cookies")]
+        .into_iter()
+        .find(|p| p.is_file())
+    else {
+        return Ok(Vec::new());
+    };
+    login::with_db_copy(&db, |conn| {
+        let mut stmt = conn.prepare(
+            "SELECT encrypted_value, value FROM cookies WHERE name = ?1 AND host_key LIKE ?2",
+        )?;
+        stmt.query_map((COOKIE, format!("%{HOST_SUFFIX}")), |r| {
+            // Unencrypted cookies keep their value in `value`.
+            let mut v: Vec<u8> = r.get(0)?;
+            v.extend(r.get::<_, String>(1)?.into_bytes());
+            Ok(v)
+        })?
+        .collect()
+    })
+}
+
+/// Asks the browser to quit, so it saves its cookies and doesn't offer to
+/// restore the window next time; kills it if it doesn't.
+async fn quit(browser: &mut Child) {
+    if let Some(pid) = browser.id() {
+        // On macOS the browser exits on SIGTERM without saving its cookies;
+        // it only saves them when asked to quit as an app, as ⌘Q does. This
+        // asks just this process, not any other window of the same browser.
+        #[cfg(target_os = "macos")]
+        let quit = Command::new("osascript")
+            .args([
+                "-l",
+                "JavaScript",
+                "-e",
+                &format!(
+                    "ObjC.import('AppKit'); \
+                     $.NSRunningApplication.runningApplicationWithProcessIdentifier({pid}).terminate"
+                ),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        #[cfg(not(target_os = "macos"))]
+        let quit = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        if let Err(e) = quit {
+            tracing::debug!("asking the sign-in browser to quit: {e}");
+        }
+    }
+    if tokio::time::timeout(Duration::from_secs(10), browser.wait())
         .await
         .is_err()
     {
-        let _ = child.kill().await;
+        let _ = browser.kill().await;
+    }
+}
+
+/// Reopens the profile headless with its DevTools port and takes the
+/// newest token from its cookies. Only a blank page is open, so no F1 page
+/// sees the port.
+async fn read_token(exe: &Path, profile: &Path) -> anyhow::Result<Token> {
+    // The browser writes its debugging port here once it is listening.
+    let port_file = profile.join("DevToolsActivePort");
+    let _ = std::fs::remove_file(&port_file);
+    let mut browser = launch(
+        exe,
+        profile,
+        &["--headless=new", "--remote-debugging-port=0", "about:blank"],
+    )?;
+    let res = async {
+        let mut cdp = connect(&mut browser, &port_file).await?;
+        let cookies = cdp.call("Storage.getCookies").await?;
+        let _ = cdp.call("Browser.close").await;
+        newest_token(&cookies, Utc::now())
+            .context("signed in, but F1 TV's cookie holds no valid subscription token")
+    }
+    .await;
+    if tokio::time::timeout(Duration::from_secs(5), browser.wait())
+        .await
+        .is_err()
+    {
+        let _ = browser.kill().await;
     }
     res
 }
 
-async fn wait_for_token(child: &mut Child, port_file: &Path) -> anyhow::Result<Token> {
+async fn connect(browser: &mut Child, port_file: &Path) -> anyhow::Result<Cdp> {
     let deadline = Instant::now() + Duration::from_secs(20);
     let (port, path) = loop {
         if let Some(p) = std::fs::read_to_string(port_file)
@@ -129,11 +328,8 @@ async fn wait_for_token(child: &mut Child, port_file: &Path) -> anyhow::Result<T
         {
             break p;
         }
-        if child.try_wait()?.is_some() {
-            bail!(
-                "the browser exited at once; if a pitwall sign-in window is already open, \
-                 close it and try again"
-            );
+        if browser.try_wait()?.is_some() {
+            bail!("the browser exited before it could read the sign-in");
         }
         if Instant::now() > deadline {
             bail!("the browser didn't open its debugging port");
@@ -143,115 +339,7 @@ async fn wait_for_token(child: &mut Child, port_file: &Path) -> anyhow::Result<T
     let (ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}{path}"))
         .await
         .context("connecting to the browser")?;
-    let mut cdp = Cdp { ws, id: 0 };
-
-    // A token the profile already had is not the one we're waiting for.
-    let seen: Vec<String> = tokens(&cdp.call("Storage.getCookies").await?)
-        .into_iter()
-        .map(|t| t.token)
-        .collect();
-    let deadline = Instant::now() + WAIT;
-    // The page we're attached to, by target and session id.
-    let mut attached: Option<(String, String)> = None;
-    let mut banner_answered = false;
-    loop {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        // On macOS the browser keeps running after its last window closes,
-        // and then can't list cookies, so check for a window first.
-        let targets = cdp.call("Target.getTargets").await?;
-        let page = targets["targetInfos"]
-            .as_array()
-            .and_then(|ts| ts.iter().find(|t| t["type"] == "page"))
-            .and_then(|t| t["targetId"].as_str())
-            .map(str::to_owned);
-        let Some(page) = page else {
-            let _ = cdp.call("Browser.close").await;
-            bail!("the sign-in window was closed before signing in");
-        };
-        if !banner_answered {
-            let session = match &attached {
-                Some((id, s)) if *id == page => s.clone(),
-                _ => {
-                    let r = cdp
-                        .call_in(
-                            None,
-                            "Target.attachToTarget",
-                            json!({ "targetId": page, "flatten": true }),
-                        )
-                        .await?;
-                    let s = r["sessionId"].as_str().unwrap_or_default().to_owned();
-                    attached = Some((page, s.clone()));
-                    s
-                }
-            };
-            // Best effort: if it fails, the banner is still there to click.
-            banner_answered = answer_cookie_banner(&mut cdp, &session)
-                .await
-                .unwrap_or(false);
-        }
-        let cookies = cdp.call("Storage.getCookies").await?;
-        if let Some(t) = fresh_token(&cookies, &seen, Utc::now()) {
-            let _ = cdp.call("Browser.close").await;
-            return Ok(t);
-        }
-        if Instant::now() > deadline {
-            let _ = cdp.call("Browser.close").await;
-            bail!(
-                "gave up waiting for the sign-in after {} minutes",
-                WAIT.as_secs() / 60
-            );
-        }
-    }
-}
-
-/// Answers F1's cookie banner with "Essential only cookies" if it's
-/// showing in the page `session` is attached to; returns whether it was.
-async fn answer_cookie_banner(cdp: &mut Cdp, session: &str) -> anyhow::Result<bool> {
-    let tree = cdp
-        .call_in(Some(session), "Page.getFrameTree", json!({}))
-        .await?;
-    for frame in consent_frames(&tree["frameTree"]) {
-        let world = cdp
-            .call_in(
-                Some(session),
-                "Page.createIsolatedWorld",
-                json!({ "frameId": frame }),
-            )
-            .await?;
-        let r = cdp
-            .call_in(
-                Some(session),
-                "Runtime.evaluate",
-                json!({
-                    "expression": ESSENTIAL_ONLY,
-                    "contextId": world["executionContextId"],
-                    "returnByValue": true,
-                }),
-            )
-            .await?;
-        if r["result"]["value"] == true {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// The ids of the frames in a `Page.getFrameTree` node that come from
-/// F1's consent host.
-fn consent_frames(node: &Value) -> Vec<String> {
-    let mut ids = Vec::new();
-    let frame = &node["frame"];
-    if frame["url"]
-        .as_str()
-        .is_some_and(|u| u.starts_with(CONSENT_ORIGIN))
-        && let Some(id) = frame["id"].as_str()
-    {
-        ids.push(id.to_owned());
-    }
-    for child in node["childFrames"].as_array().into_iter().flatten() {
-        ids.extend(consent_frames(child));
-    }
-    ids
+    Ok(Cdp { ws, id: 0 })
 }
 
 /// `DevToolsActivePort`: the port on the first line, the browser's
@@ -263,8 +351,9 @@ fn parse_port_file(text: &str) -> Option<(u16, String)> {
     path.starts_with('/').then(|| (port, path.to_owned()))
 }
 
-/// The F1 TV tokens in a `Storage.getCookies` result.
-fn tokens(cookies: &Value) -> Vec<Token> {
+/// The unexpired F1 TV token in a `Storage.getCookies` result that expires
+/// last.
+fn newest_token(cookies: &Value, now: DateTime<Utc>) -> Option<Token> {
     cookies["cookies"]
         .as_array()
         .into_iter()
@@ -280,41 +369,21 @@ fn tokens(cookies: &Value) -> Vec<Token> {
             let expires = config::token_expiry(&token)?;
             Some(Token { token, expires })
         })
-        .collect()
-}
-
-/// The unexpired token that wasn't there before, if one has appeared.
-fn fresh_token(cookies: &Value, seen: &[String], now: DateTime<Utc>) -> Option<Token> {
-    tokens(cookies)
-        .into_iter()
-        .filter(|t| t.expires > now && !seen.contains(&t.token))
+        .filter(|t| t.expires > now)
         .max_by_key(|t| t.expires)
 }
 
-/// A minimal DevTools protocol client: one call at a time, events ignored.
+/// A minimal DevTools protocol client: one browser-level call at a time,
+/// events ignored.
 struct Cdp {
     ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
     id: u64,
 }
 
 impl Cdp {
-    /// A browser-level call without parameters.
     async fn call(&mut self, method: &str) -> anyhow::Result<Value> {
-        self.call_in(None, method, json!({})).await
-    }
-
-    /// A call in an attached target's `session`, or the browser's.
-    async fn call_in(
-        &mut self,
-        session: Option<&str>,
-        method: &str,
-        params: Value,
-    ) -> anyhow::Result<Value> {
         self.id += 1;
-        let mut msg = json!({ "id": self.id, "method": method, "params": params });
-        if let Some(s) = session {
-            msg["sessionId"] = s.into();
-        }
+        let msg = json!({ "id": self.id, "method": method, "params": {} });
         self.ws.send(Message::text(msg.to_string())).await?;
         while let Some(msg) = self.ws.next().await {
             let Message::Text(text) = msg? else {
@@ -328,7 +397,7 @@ impl Cdp {
                 return Ok(v["result"].take());
             }
         }
-        bail!("the sign-in window was closed before signing in")
+        bail!("the browser closed while reading the sign-in")
     }
 }
 
@@ -336,6 +405,7 @@ impl Cdp {
 mod tests {
     use super::*;
     use base64::Engine;
+    use rusqlite::Connection;
 
     fn jwt(exp: i64) -> String {
         let e = base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -362,43 +432,94 @@ mod tests {
     }
 
     #[test]
-    fn finds_consent_frames() {
-        let tree = json!({
-            "frame": { "id": "top", "url": "https://account.formula1.com/" },
-            "childFrames": [
-                { "frame": { "id": "stripe", "url": "https://js.stripe.com/v3/" } },
-                { "frame": { "id": "app", "url": "https://static.formula1.com/account/" },
-                  "childFrames": [
-                    { "frame": { "id": "banner", "url": "https://consent.formula1.com/index.html?x=1" } },
-                  ] },
-                { "frame": { "id": "fake", "url": "https://consent.formula1.com.evil.com/" } },
-            ],
-        });
-        assert_eq!(consent_frames(&tree), vec!["banner".to_owned()]);
-    }
-
-    #[test]
-    fn waits_for_a_new_unexpired_token() {
+    fn takes_the_newest_unexpired_token() {
         let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
         let old = jwt(1_800_000_000 + 86400);
         let expired = jwt(1_700_000_000);
         let new = jwt(1_800_000_000 + 4 * 86400);
-        let seen = vec![old.clone()];
 
-        let before = json!({ "cookies": [cookie(".formula1.com", COOKIE, &old)] });
-        assert!(fresh_token(&before, &seen, now).is_none());
-
-        let after = json!({ "cookies": [
-            cookie(".formula1.com", COOKIE, &old),
+        let none = json!({ "cookies": [
             cookie(".formula1.com", COOKIE, &expired),
             cookie(".formula1.com", "other", &new),
             cookie("evil.com", COOKIE, &new),
         ] });
-        assert!(fresh_token(&after, &seen, now).is_none());
+        assert!(newest_token(&none, now).is_none());
 
-        let signed_in = json!({ "cookies": [cookie(".formula1.com", COOKIE, &new)] });
-        let t = fresh_token(&signed_in, &seen, now).unwrap();
+        let signed_in = json!({ "cookies": [
+            cookie(".formula1.com", COOKIE, &old),
+            cookie(".formula1.com", COOKIE, &new),
+        ] });
+        let t = newest_token(&signed_in, now).unwrap();
         assert_eq!(t.token, new);
         assert_eq!(t.expires.timestamp(), 1_800_000_000 + 4 * 86400);
+    }
+
+    #[test]
+    fn sees_the_window_reach_f1tv() {
+        let profile = tempfile::tempdir().unwrap();
+        assert!(!visited_f1tv(profile.path(), 0).unwrap());
+
+        let dir = profile.path().join("Default");
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = Connection::open(dir.join("History")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE urls (id INTEGER PRIMARY KEY, url TEXT);
+             CREATE TABLE visits (id INTEGER PRIMARY KEY, url INTEGER, visit_time INTEGER);
+             INSERT INTO urls VALUES (1, 'https://account.formula1.com/#/en/login');
+             INSERT INTO urls VALUES (2, 'https://f1tv.formula1.com/');
+             INSERT INTO visits VALUES (1, 2, 100);
+             INSERT INTO visits VALUES (2, 1, 300);",
+        )
+        .unwrap();
+        // Only the visit to F1 TV counts, and only if it's new.
+        assert!(visited_f1tv(profile.path(), 50).unwrap());
+        assert!(!visited_f1tv(profile.path(), 200).unwrap());
+        assert_eq!(
+            chrome_time(DateTime::from_timestamp(0, 0).unwrap()),
+            11_644_473_600_000_000
+        );
+    }
+
+    #[test]
+    fn sees_f1tv_open_in_a_new_session() {
+        let profile = tempfile::tempdir().unwrap();
+        assert!(!session_shows_f1tv(profile.path(), 0));
+
+        let dir = profile.path().join("Default/Sessions");
+        std::fs::create_dir_all(&dir).unwrap();
+        // The sign-in page names F1 TV only percent-encoded.
+        std::fs::write(
+            dir.join("Session_200"),
+            format!("\0\x01{SIGN_IN_URL}\0https://account.formula1.com/#/en/login\0"),
+        )
+        .unwrap();
+        // An earlier sign-in's session.
+        std::fs::write(dir.join("Tabs_100"), b"\0https://f1tv.formula1.com/\0").unwrap();
+        assert!(!session_shows_f1tv(profile.path(), 150));
+
+        std::fs::write(dir.join("Tabs_200"), b"\0\x07https://f1tv.formula1.com/\0").unwrap();
+        assert!(session_shows_f1tv(profile.path(), 150));
+        assert!(!session_shows_f1tv(profile.path(), 250));
+    }
+
+    #[test]
+    fn sees_cookies_appear_in_the_profile() {
+        let profile = tempfile::tempdir().unwrap();
+        assert!(cookie_rows(profile.path()).unwrap().is_empty());
+
+        let dir = profile.path().join("Default/Network");
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = Connection::open(dir.join("Cookies")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, encrypted_value BLOB);
+             INSERT INTO cookies VALUES ('.formula1.com', 'login-session', '', x'763131aa');
+             INSERT INTO cookies VALUES ('.formula1.com', 'other', '', x'763131bb');
+             INSERT INTO cookies VALUES ('evil.com', 'login-session', '', x'763131cc');",
+        )
+        .unwrap();
+        assert_eq!(
+            cookie_rows(profile.path()).unwrap(),
+            vec![b"v11\xaa".to_vec()]
+        );
     }
 }
